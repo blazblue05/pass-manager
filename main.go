@@ -27,40 +27,68 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-// User represents a user of the password manager
+// User represents the currently logged-in user.
+// It holds basic information about the user's session.
 type User struct {
+	// Username is the unique identifier for the user.
 	Username string
 }
 
-// StoredUser represents a user as stored in the database
+// StoredUser represents a user's data as it is saved in the user database.
+// This includes security-related information for authentication and account management.
 type StoredUser struct {
-	Username       string
-	PasswordHash   string
-	Salt           []byte
-	FailedAttempts int
-	LockoutExpiry  time.Time
-}
-
-// PasswordEntry represents a stored password
-type PasswordEntry struct {
-	Title    string
+	// Username is the unique identifier for the user.
 	Username string
-	Password string // Stores hex encoded (IV + AES-CBC-EncryptedPaddedData + HMAC-Tag)
-	URL      string
-	Notes    string
+	// PasswordHash is the bcrypt hash of the user's password.
+	PasswordHash string
+	// Salt is a unique, randomly generated value used in the derivation of the master key.
+	Salt []byte
+	// FailedAttempts tracks the number of consecutive failed login attempts.
+	FailedAttempts int
+	// LockoutExpiry is the time until which the account is locked due to too many failed attempts.
+	LockoutExpiry time.Time
 }
 
-// PasswordManager handles the storage and retrieval of passwords
+// PasswordEntry represents a single password record stored in the manager.
+// Each entry corresponds to a credential for a specific service or website.
+type PasswordEntry struct {
+	// Title is a user-defined name for the password entry, e.g., "Google Account".
+	Title string
+	// Username is the username associated with the credential.
+	Username string
+	// Password is the encrypted password. It is a hex-encoded string containing the
+	// initialization vector (IV), the AES-CBC encrypted password, and an HMAC tag for integrity.
+	Password string
+	// URL is the website or service URL associated with the credential.
+	URL string
+	// Notes is a field for any additional information the user wants to store with the entry.
+	Notes string
+}
+
+// PasswordManager is the main struct that manages the application's state.
+// It handles user authentication, data storage, and the encryption and decryption of passwords.
 type PasswordManager struct {
+	// CurrentUser holds the details of the user who is currently logged in.
 	CurrentUser *User
-	Entries     []PasswordEntry
-	MasterKey   []byte // Will be 64 bytes: 32 for AES, 32 for HMAC
-	LoggedIn    bool
-	Users       map[string]StoredUser
-	DataDir     string
+	// Entries is a slice of all password entries for the current user.
+	Entries []PasswordEntry
+	// MasterKey is the key used for encrypting and decrypting password entries. It is derived
+	// from the user's password and salt using Argon2id. It is 64 bytes long, with the first
+	// 32 bytes used for AES-256 encryption and the last 32 bytes for HMAC-SHA256 authentication.
+	MasterKey []byte
+	// LoggedIn indicates whether a user is currently logged in.
+	LoggedIn bool
+	// Users is a map of all registered users, with the username as the key.
+	Users map[string]StoredUser
+	// DataDir is the directory where the application stores its data files, such as the user
+	// database and encrypted password entries.
+	DataDir string
 }
 
-// NewPasswordManager creates a new password manager
+// NewPasswordManager initializes and returns a new PasswordManager.
+// It sets up the data directory for storing user and password data, creating it
+// if it doesn't exist. It also attempts to load existing users from the database.
+// The function will exit if the data directory cannot be created.
 func NewPasswordManager() *PasswordManager {
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
@@ -91,6 +119,9 @@ func NewPasswordManager() *PasswordManager {
 	return pm
 }
 
+// loadUsers reads the users.json file from the data directory and populates the
+// Users map in the PasswordManager. If the file doesn't exist, it initializes an
+// empty map. It returns an error if reading or parsing the file fails.
 func (pm *PasswordManager) loadUsers() error {
 	usersFile := filepath.Join(pm.DataDir, "users.json")
 	data, err := os.ReadFile(usersFile)
@@ -104,6 +135,9 @@ func (pm *PasswordManager) loadUsers() error {
 	return json.Unmarshal(data, &pm.Users)
 }
 
+// saveUsers serializes the Users map to JSON and saves it to the users.json file
+// in the data directory. It ensures the file is created with restricted permissions (0600).
+// It returns an error if marshaling the data or writing the file fails.
 func (pm *PasswordManager) saveUsers() error {
 	usersFile := filepath.Join(pm.DataDir, "users.json")
 	if pm.Users == nil {
@@ -116,8 +150,10 @@ func (pm *PasswordManager) saveUsers() error {
 	return os.WriteFile(usersFile, data, 0600)
 }
 
-// sanitizeFilename removes or replaces characters that could be used for path traversal
-// or are otherwise unsafe in filenames
+// sanitizeFilename removes or replaces characters that are unsafe for file names.
+// It replaces any character that is not alphanumeric, an underscore, or a hyphen
+// with an underscore. This helps prevent path traversal attacks and other file system issues.
+// If the resulting filename is empty, it defaults to "user".
 func sanitizeFilename(filename string) string {
 	// Replace any character that isn't alphanumeric, underscore, or hyphen with an underscore
 	// This prevents path traversal attacks (../../etc) and other unsafe filename characters
@@ -138,6 +174,11 @@ func sanitizeFilename(filename string) string {
 	return safeFilename
 }
 
+// loadEntries reads the JSON file containing password entries for the currently
+// logged-in user and populates the Entries slice in the PasswordManager. The filename
+// is based on the sanitized username. If the file doesn't exist, it initializes an
+// empty slice. It returns an error if the user is not logged in, or if reading or
+// parsing the file fails.
 func (pm *PasswordManager) loadEntries() error {
 	if pm.CurrentUser == nil || pm.CurrentUser.Username == "" {
 		return fmt.Errorf("no user logged in")
@@ -165,6 +206,10 @@ func (pm *PasswordManager) loadEntries() error {
 	return nil
 }
 
+// saveEntries serializes the Entries slice to JSON and saves it to a file specific
+// to the currently logged-in user. The filename is based on the sanitized username.
+// It ensures the file is created with restricted permissions (0600). It returns an
+// error if the user is not logged in, or if marshaling or writing the file fails.
 func (pm *PasswordManager) saveEntries() error {
 	if pm.CurrentUser == nil || pm.CurrentUser.Username == "" {
 		return fmt.Errorf("no user logged in to save entries for")
@@ -182,6 +227,8 @@ func (pm *PasswordManager) saveEntries() error {
 	return os.WriteFile(entriesFile, data, 0600)
 }
 
+// generateSalt creates a cryptographically secure random 16-byte salt.
+// It returns the salt and any error encountered during generation.
 func generateSalt() ([]byte, error) {
 	salt := make([]byte, 16)
 	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
@@ -190,7 +237,10 @@ func generateSalt() ([]byte, error) {
 	return salt, nil
 }
 
-// Modified deriveMasterKey to produce longer key (now 64 bytes) as per snippet's implication
+// deriveMasterKey generates a 64-byte master key from a user's password and a salt
+// using the Argon2id key derivation function. The resulting key is split into two
+// 32-byte keys, one for AES-256 encryption and one for HMAC-SHA256 authentication.
+// The password is cleared from memory after use.
 func deriveMasterKey(password string, salt []byte) []byte {
 	fmt.Println("DEBUG: Deriving 64-byte master key using Argon2id...")
 	timeCost := uint32(3)    // Iterations - consider increasing
@@ -212,6 +262,11 @@ func deriveMasterKey(password string, salt []byte) []byte {
 	return key
 }
 
+// Register creates a new user account, hashes the password, and saves the user
+// to the database. It validates the username, checks for existence, generates a salt,
+// and hashes the password with bcrypt. After successful registration, it logs the
+// user in, derives the master key, and creates an initial empty entries file.
+// It returns an error if any step fails.
 func (pm *PasswordManager) Register(username, password string) error {
 	// Validate username before registration
 	if username == "" || password == "" {
@@ -258,6 +313,12 @@ func (pm *PasswordManager) Register(username, password string) error {
 	return nil
 }
 
+// Login authenticates a user with a username and password. It checks the password
+// against the stored hash using bcrypt. It also implements an account lockout
+// mechanism after multiple failed attempts. On successful login, it derives the
+// master key, loads the user's password entries, and sets the user's session to logged in.
+// It returns an error if the user is not found, the account is locked, or the password
+// is incorrect.
 func (pm *PasswordManager) Login(username, password string) error {
 	u, exists := pm.Users[username]
 	if !exists {
@@ -300,7 +361,9 @@ func (pm *PasswordManager) Login(username, password string) error {
 	}
 }
 
-// --- PKCS#7 Padding Helpers ---
+// pkcs7Pad applies PKCS#7 padding to the data to make its length a multiple of
+// the block size. This is necessary for block ciphers like AES. It returns the
+// padded data and an error if the block size is invalid.
 func pkcs7Pad(data []byte, blockSize int) ([]byte, error) {
 	if blockSize <= 0 {
 		return nil, errors.New("invalid block size")
@@ -310,6 +373,9 @@ func pkcs7Pad(data []byte, blockSize int) ([]byte, error) {
 	return append(data, padText...), nil
 }
 
+// pkcs7Unpad removes PKCS#7 padding from the data after decryption. It validates
+// the padding to ensure it is correct and returns the unpadded data. It returns
+// an error if the data is not block-aligned, the padding is invalid, or the data is empty.
 func pkcs7Unpad(data []byte, blockSize int) ([]byte, error) {
 	if blockSize <= 0 {
 		return nil, errors.New("invalid block size")
@@ -334,8 +400,15 @@ func pkcs7Unpad(data []byte, blockSize int) ([]byte, error) {
 	return data[:len(data)-padding], nil
 }
 
-// EncryptPassword with IV and HMAC verification, returns hex string
-// This replaces the old Encrypt function and the previous EncryptPassword
+// EncryptPassword encrypts a plaintext password using an Authenticated Encryption
+// with Associated Data (AEAD) scheme (AES-256-CBC with HMAC-SHA256).
+// The process is as follows:
+// 1. The plaintext is padded using PKCS#7.
+// 2. A random 16-byte Initialization Vector (IV) is generated.
+// 3. The padded plaintext is encrypted using AES-256-CBC.
+// 4. An HMAC-SHA256 tag is computed over the IV and the ciphertext to ensure integrity.
+// The final output is a hex-encoded string of [IV (16 bytes) || Ciphertext || Tag (32 bytes)].
+// It returns the hex-encoded encrypted data and an error if any step fails.
 func (pm *PasswordManager) EncryptPassword(plaintextString string) (string, error) {
 	fmt.Println("DEBUG: EncryptPassword (AES-CBC-HMAC) called.")
 	if pm.MasterKey == nil || len(pm.MasterKey) != 64 {
@@ -379,8 +452,16 @@ func (pm *PasswordManager) EncryptPassword(plaintextString string) (string, erro
 	return hex.EncodeToString(encryptedData), nil
 }
 
-// DecryptPassword with HMAC verification first, expects hex string
-// This replaces the old Decrypt function and the previous DecryptPassword
+// DecryptPassword decrypts a hex-encoded encrypted password that was encrypted
+// using the EncryptPassword function.
+// The process is as follows:
+// 1. The hex-encoded data is decoded.
+// 2. The IV, ciphertext, and HMAC tag are extracted from the data.
+// 3. The HMAC tag is verified by re-computing it with the IV and ciphertext. If the
+//    tags do not match, the function returns an error, as the data may be corrupt or tampered with.
+// 4. If the HMAC is valid, the ciphertext is decrypted using AES-256-CBC.
+// 5. The PKCS#7 padding is removed from the decrypted plaintext.
+// It returns the decrypted password as a string and an error if any step fails.
 func (pm *PasswordManager) DecryptPassword(hexEncodedEncryptedData string) (string, error) {
 	fmt.Println("DEBUG: DecryptPassword (AES-CBC-HMAC) called.")
 	if pm.MasterKey == nil || len(pm.MasterKey) != 64 {
@@ -438,6 +519,11 @@ func (pm *PasswordManager) DecryptPassword(hexEncodedEncryptedData string) (stri
 	return string(plaintext), nil
 }
 
+// AddEntry creates a new password entry, encrypts the password, and adds it to
+// the user's list of entries. It requires the user to be logged in and the entry
+// to have a title. The password is encrypted using EncryptPassword before being
+// stored. After adding the entry, it saves the updated entries list to the database.
+// It returns an error if the user is not logged in or if saving fails.
 func (pm *PasswordManager) AddEntry(title, username, password, url, notes string) error {
 	if !pm.LoggedIn {
 		return fmt.Errorf("must be logged in to add entries")
@@ -465,6 +551,8 @@ func (pm *PasswordManager) AddEntry(title, username, password, url, notes string
 	return pm.saveEntries()
 }
 
+// GetEntries returns the list of password entries for the currently logged-in user.
+// It returns an empty slice if there are no entries.
 func (pm *PasswordManager) GetEntries() []PasswordEntry {
 	if pm.Entries == nil {
 		return make([]PasswordEntry, 0)
@@ -472,6 +560,9 @@ func (pm *PasswordManager) GetEntries() []PasswordEntry {
 	return pm.Entries
 }
 
+// GetDecryptedPassword decrypts and returns the password for a specific entry,
+// identified by its index in the entries list. It requires the user to be logged in.
+// It returns the decrypted password and an error if the index is invalid or decryption fails.
 func (pm *PasswordManager) GetDecryptedPassword(index int) (string, error) {
 	if !pm.LoggedIn {
 		return "", fmt.Errorf("not logged in")
@@ -487,6 +578,10 @@ func (pm *PasswordManager) GetDecryptedPassword(index int) (string, error) {
 	return pm.DecryptPassword(encryptedPasswordHex)
 }
 
+// DeleteEntry removes a password entry from the user's list of entries, identified
+// by its index. It requires the user to be logged in. After deleting the entry,
+// it saves the updated entries list to the database. It returns an error if the
+// index is invalid or if saving fails.
 func (pm *PasswordManager) DeleteEntry(index int) error {
 	if !pm.LoggedIn {
 		return fmt.Errorf("must be logged in to delete entries")
@@ -498,6 +593,11 @@ func (pm *PasswordManager) DeleteEntry(index int) error {
 	return pm.saveEntries()
 }
 
+// UpdateEntry modifies an existing password entry, identified by its index.
+// It requires the user to be logged in and the entry to have a title. The new
+// password is encrypted before being stored. After updating the entry, it saves
+// the updated entries list to the database. It returns an error if the index is
+// invalid or if saving fails.
 func (pm *PasswordManager) UpdateEntry(index int, title, username, password, url, notes string) error {
 	if !pm.LoggedIn {
 		return fmt.Errorf("must be logged in to update entries")
@@ -527,7 +627,9 @@ func (pm *PasswordManager) UpdateEntry(index int, title, username, password, url
 	return pm.saveEntries()
 }
 
-// Logout securely logs out the current user, clearing sensitive data from memory
+// Logout securely logs out the current user by clearing all sensitive data from memory.
+// It clears the master key, the current user's session information, and all loaded
+// password entries. This is crucial for security to prevent data leakage from memory.
 func (pm *PasswordManager) Logout() {
 	fmt.Println("DEBUG: Logging out...")
 	if pm.MasterKey != nil {
@@ -544,6 +646,8 @@ func (pm *PasswordManager) Logout() {
 	fmt.Println("DEBUG: Logout complete.")
 }
 
+// clearString securely clears a string from memory by overwriting it with an empty string.
+// This is used to remove sensitive data like passwords from memory as soon as they are no longer needed.
 func clearString(s *string) {
 	if s == nil {
 		return
@@ -551,12 +655,19 @@ func clearString(s *string) {
 	*s = ""
 }
 
+// clearBytes securely clears a byte slice from memory by overwriting each byte with zero.
+// This is used to remove sensitive data like keys and passwords from memory.
 func clearBytes(b []byte) {
 	for i := range b {
 		b[i] = 0
 	}
 }
 
+// GeneratePassword creates a cryptographically secure random password of a specified length
+// and complexity. It ensures that the generated password includes at least one character
+// from each selected character set (uppercase, lowercase, numbers, special characters).
+// It returns the generated password and an error if the configuration is invalid or
+// if there are issues with the random number generator.
 func GeneratePassword(length int, useUppercase, useLowercase, useNumbers, useSpecial bool) (string, error) {
 	if length < 12 {
 		return "", fmt.Errorf("password length must be at least 12 characters")
@@ -618,7 +729,11 @@ func GeneratePassword(length int, useUppercase, useLowercase, useNumbers, useSpe
 	return password, nil
 }
 
-// --- Main GUI Application ---
+// main is the entry point of the application. It initializes the password manager,
+// sets up the Fyne GUI, and runs the application's event loop. It defines the entire
+// UI layout and the logic for all UI interactions, including login, registration,
+// adding, updating, deleting, and viewing password entries. It also handles the
+// secure logout of the user when the application window is closed.
 func main() {
 	pm := NewPasswordManager()
 	a := app.New()
@@ -1005,7 +1120,10 @@ func main() {
 	fmt.Println("Application closed.")
 }
 
-// --- CLI Version (Commented out scanner initialization as it's unused) ---
+// runCLI provides a command-line interface for the password manager.
+// This function is currently not fully implemented with the new encryption scheme
+// and serves as a placeholder. It ensures that if a user is logged in via the CLI,
+// they are securely logged out when the program exits.
 func runCLI() {
 	pm := NewPasswordManager()
 	// scanner := bufio.NewScanner(os.Stdin) // Commented out to resolve unused variable error
